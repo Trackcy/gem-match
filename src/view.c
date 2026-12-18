@@ -22,11 +22,26 @@ enum {
     TILE_RADIUS = 16
 };
 
+typedef enum {
+    BTN_NONE = -1,
+    BTN_UNDO = 0,
+    BTN_NEW,
+    BTN_QUIT,
+    BTN_COUNT
+} ButtonId;
+
 static const wchar_t WINDOW_CLASS_NAME[] = L"GemMatchViewWindow";
 
 static HINSTANCE g_instance = NULL;
 static HWND g_hwnd = NULL;
 static HBRUSH g_class_brush = NULL;
+static HCURSOR g_hand_cursor = NULL;
+
+/* 鼠标位置和“是否在窗口内”只用于画悬停效果，不参与游戏规则判断。 */
+static int g_mouse_x = 0;
+static int g_mouse_y = 0;
+static int g_mouse_inside = 0;
+static ButtonId g_pressed_button = BTN_NONE;
 
 static HFONT g_font_title = NULL;
 static HFONT g_font_score = NULL;
@@ -126,6 +141,39 @@ static void queue_input(InputType type, int r, int c)
     g_has_pending_input = 1;
 }
 
+/* 把客户区坐标换成棋盘行列；落在棋盘外返回 0。 */
+static int board_cell_at(int x, int y, int *r, int *c)
+{
+    if (x < BOARD_X || x >= BOARD_X + COLS * CELL_SIZE ||
+        y < BOARD_Y || y >= BOARD_Y + ROWS * CELL_SIZE) {
+        return 0;
+    }
+    *c = (x - BOARD_X) / CELL_SIZE;
+    *r = (y - BOARD_Y) / CELL_SIZE;
+    return 1;
+}
+
+static ButtonId hit_button_at(int x, int y)
+{
+    POINT p = {x, y};
+    if (PtInRect(&BUTTON_UNDO, p)) return BTN_UNDO;
+    if (PtInRect(&BUTTON_NEW, p)) return BTN_NEW;
+    if (PtInRect(&BUTTON_QUIT, p)) return BTN_QUIT;
+    return BTN_NONE;
+}
+
+/* 0..255 的三角波，纯整数计算，用来做选中框的呼吸亮度。 */
+static int pulse_wave(void)
+{
+    const DWORD period = 1600;
+    const DWORD half = period / 2;
+    DWORD phase = GetTickCount() % period;
+    if (phase < half) {
+        return (int)(phase * 255 / half);
+    }
+    return (int)((period - phase) * 255 / half);
+}
+
 /* 在矩形内画一个圆角矩形；fill 是填充色，border 是边框色。 */
 static void fill_round_rect(HDC dc, int left, int top, int right, int bottom,
                             int radius, COLORREF fill, COLORREF border,
@@ -147,25 +195,61 @@ static void fill_round_rect(HDC dc, int left, int top, int right, int bottom,
     DeleteObject(brush);
 }
 
-static void draw_button(HDC dc, const RECT *rect, const wchar_t *label)
+static void draw_button(HDC dc, const RECT *rect, const wchar_t *label,
+                        int hovered, int pressed)
 {
+    COLORREF fill = COLOR_BUTTON;
+    COLORREF edge = COLOR_BUTTON_EDGE;
+    COLORREF text = COLOR_TEXT;
+    int border_width = 1;
+
+    if (pressed) {
+        fill = RGB(31, 40, 67);              /* 按下去：更深 */
+        edge = RGB(232, 184, 75);
+        text = RGB(255, 237, 180);
+        border_width = 2;
+    } else if (hovered) {
+        fill = RGB(58, 73, 114);             /* 悬停：更亮 */
+        edge = COLOR_SELECT;
+        border_width = 2;
+    }
+
     fill_round_rect(dc, rect->left, rect->top, rect->right, rect->bottom,
-                    12, COLOR_BUTTON, COLOR_BUTTON_EDGE, 1);
+                    12, fill, edge, border_width);
 
     HGDIOBJ old_font = SelectObject(dc, g_font_button);
-    SetTextColor(dc, COLOR_TEXT);
+    SetTextColor(dc, text);
     RECT text_rect = *rect;
+    if (pressed) {
+        /* 文字下沉 1 像素，手上有“按下去了”的感觉。 */
+        text_rect.top += 1;
+        text_rect.bottom += 1;
+    }
     DrawTextW(dc, label, -1, &text_rect,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, old_font);
 }
 
-static void draw_tile(HDC dc, int r, int c, int value, int selected)
+static void draw_tile(HDC dc, int r, int c, int value,
+                      int selected, int hovered)
 {
     int left = BOARD_X + c * CELL_SIZE + TILE_INSET;
     int top = BOARD_Y + r * CELL_SIZE + TILE_INSET;
     int right = BOARD_X + (c + 1) * CELL_SIZE - TILE_INSET;
     int bottom = BOARD_Y + (r + 1) * CELL_SIZE - TILE_INSET;
+    int pulse = selected ? pulse_wave() : 0;
+
+    if (selected) {
+        /*
+         * 先画一圈比宝石大 3 像素的金色光晕，再让宝石盖住中间。
+         * 颜色由 pulse_wave() 驱动，所以选中框会缓慢明暗呼吸。
+         */
+        COLORREF halo = RGB(45 + pulse * 85 / 255,
+                            38 + pulse * 60 / 255,
+                            18 + pulse * 30 / 255);
+        fill_round_rect(dc, left - 3, top - 3, right + 3, bottom + 3,
+                        TILE_RADIUS + 3, halo, halo, 0);
+    }
 
     if (value >= 0 && value < GEMS) {
         fill_round_rect(dc, left, top, right, bottom,
@@ -192,12 +276,25 @@ static void draw_tile(HDC dc, int r, int c, int value, int selected)
     }
 
     if (selected) {
-        /* 用空心粗边框高亮已选中的第一格，不遮住宝石。 */
-        HPEN pen = CreatePen(PS_SOLID, 4, COLOR_SELECT);
+        /* 用会呼吸的亮金色边框标出第一格，不遮住宝石文字。 */
+        COLORREF bright = RGB(185 + pulse * 70 / 255,
+                              150 + pulse * 70 / 255,
+                              45 + pulse * 51 / 255);
+        HPEN pen = CreatePen(PS_SOLID, 3, bright);
         HGDIOBJ old_pen = SelectObject(dc, pen);
         HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        RoundRect(dc, left - 1, top - 1, right + 1, bottom + 1,
-                  (TILE_RADIUS + 1) * 2, (TILE_RADIUS + 1) * 2);
+        RoundRect(dc, left, top, right, bottom,
+                  TILE_RADIUS * 2, TILE_RADIUS * 2);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+    } else if (hovered) {
+        /* 鼠标悬停但还没选中：淡蓝白色细描边，和金色选中态区分开。 */
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(188, 201, 233));
+        HGDIOBJ old_pen = SelectObject(dc, pen);
+        HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, left - 2, top - 2, right + 2, bottom + 2,
+                  (TILE_RADIUS + 2) * 2, (TILE_RADIUS + 2) * 2);
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
         DeleteObject(pen);
@@ -234,26 +331,42 @@ static void draw_scene(HDC dc, int width, int height)
                     BOARD_Y + ROWS * CELL_SIZE + 10,
                     22, COLOR_BOARD_BACK, COLOR_BOARD_EDGE, 1);
 
+    int hover_r = -1;
+    int hover_c = -1;
+    if (g_mouse_inside &&
+        !board_cell_at(g_mouse_x, g_mouse_y, &hover_r, &hover_c)) {
+        hover_r = -1;
+        hover_c = -1;
+    }
+
     if (g_has_board) {
         for (int r = 0; r < ROWS; ++r) {
             for (int c = 0; c < COLS; ++c) {
                 int selected = g_has_first
                                && g_first.r == r && g_first.c == c;
-                draw_tile(dc, r, c, g_board.cell[r][c], selected);
+                int hovered = r == hover_r && c == hover_c;
+                draw_tile(dc, r, c, g_board.cell[r][c],
+                          selected, hovered);
             }
         }
     } else {
         /* 第一帧数据还没到时，先画空格子占位。 */
         for (int r = 0; r < ROWS; ++r) {
             for (int c = 0; c < COLS; ++c) {
-                draw_tile(dc, r, c, EMPTY, 0);
+                draw_tile(dc, r, c, EMPTY, 0, 0);
             }
         }
     }
 
-    draw_button(dc, &BUTTON_UNDO, L"撤销  U");
-    draw_button(dc, &BUTTON_NEW, L"新游戏  R");
-    draw_button(dc, &BUTTON_QUIT, L"退出  Esc");
+    ButtonId hover_button = g_mouse_inside
+                            ? hit_button_at(g_mouse_x, g_mouse_y)
+                            : BTN_NONE;
+    draw_button(dc, &BUTTON_UNDO, L"撤销  U",
+                hover_button == BTN_UNDO, g_pressed_button == BTN_UNDO);
+    draw_button(dc, &BUTTON_NEW, L"新游戏  R",
+                hover_button == BTN_NEW, g_pressed_button == BTN_NEW);
+    draw_button(dc, &BUTTON_QUIT, L"退出  Esc",
+                hover_button == BTN_QUIT, g_pressed_button == BTN_QUIT);
 }
 
 static void paint_window(HWND hwnd)
@@ -308,29 +421,79 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message,
         paint_window(hwnd);
         return 0;
 
-    case WM_LBUTTONDOWN: {
-        POINT p;
-        p.x = GET_X_LPARAM(lparam);
-        p.y = GET_Y_LPARAM(lparam);
+    case WM_MOUSEMOVE: {
+        int was_inside = g_mouse_inside;
+        int old_x = g_mouse_x;
+        int old_y = g_mouse_y;
+        g_mouse_x = GET_X_LPARAM(lparam);
+        g_mouse_y = GET_Y_LPARAM(lparam);
+        g_mouse_inside = 1;
 
-        if (PtInRect(&BUTTON_UNDO, p)) {
-            queue_input(IN_UNDO, -1, -1);
-        } else if (PtInRect(&BUTTON_NEW, p)) {
-            queue_input(IN_NEW, -1, -1);
-        } else if (PtInRect(&BUTTON_QUIT, p)) {
-            queue_input(IN_QUIT, -1, -1);
-        } else {
-            int right = BOARD_X + COLS * CELL_SIZE;
-            int bottom = BOARD_Y + ROWS * CELL_SIZE;
-            if (p.x >= BOARD_X && p.x < right &&
-                p.y >= BOARD_Y && p.y < bottom) {
-                int c = (p.x - BOARD_X) / CELL_SIZE;
-                int r = (p.y - BOARD_Y) / CELL_SIZE;
-                queue_input(IN_SELECT, r, c);
-            }
+        /* 让系统在鼠标离开客户区时补发一次 WM_MOUSELEAVE。 */
+        TRACKMOUSEEVENT track;
+        track.cbSize = sizeof(track);
+        track.dwFlags = TME_LEAVE;
+        track.hwndTrack = hwnd;
+        track.dwHoverTime = 0;
+        TrackMouseEvent(&track);
+
+        /* 悬停状态变化时立即安排重绘；不产生任何游戏事件。 */
+        if (!was_inside || g_mouse_x != old_x || g_mouse_y != old_y) {
+            InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
     }
+
+    case WM_MOUSELEAVE:
+        g_mouse_inside = 0;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT) {
+            POINT p;
+            int r, c;
+            if (GetCursorPos(&p) && ScreenToClient(hwnd, &p) &&
+                (hit_button_at(p.x, p.y) != BTN_NONE ||
+                 board_cell_at(p.x, p.y, &r, &c))) {
+                if (g_hand_cursor) {
+                    SetCursor(g_hand_cursor);
+                    return TRUE;
+                }
+            }
+        }
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+
+    case WM_LBUTTONDOWN: {
+        POINT p;
+        int r, c;
+        p.x = GET_X_LPARAM(lparam);
+        p.y = GET_Y_LPARAM(lparam);
+        g_mouse_x = p.x;
+        g_mouse_y = p.y;
+        g_mouse_inside = 1;
+        g_pressed_button = hit_button_at(p.x, p.y);
+
+        if (g_pressed_button == BTN_UNDO) {
+            queue_input(IN_UNDO, -1, -1);
+        } else if (g_pressed_button == BTN_NEW) {
+            queue_input(IN_NEW, -1, -1);
+        } else if (g_pressed_button == BTN_QUIT) {
+            queue_input(IN_QUIT, -1, -1);
+        } else if (board_cell_at(p.x, p.y, &r, &c)) {
+            queue_input(IN_SELECT, r, c);
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+        g_pressed_button = BTN_NONE;
+        g_mouse_x = GET_X_LPARAM(lparam);
+        g_mouse_y = GET_Y_LPARAM(lparam);
+        g_mouse_inside = 1;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
 
     case WM_KEYDOWN:
         /* 按住按键时的自动重复不再当作新事件。 */
@@ -374,6 +537,7 @@ int view_init(void)
     g_font_score = make_font(26, FW_BOLD, L"Microsoft YaHei UI");
     g_font_button = make_font(19, FW_NORMAL, L"Microsoft YaHei UI");
     g_font_gem = make_font(27, FW_BOLD, L"Segoe UI");
+    g_hand_cursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32649)); /* IDC_HAND */
 
     if (!g_font_title || !g_font_score || !g_font_button || !g_font_gem) {
         release_fonts();
@@ -412,6 +576,10 @@ int view_init(void)
     if (y < 0) y = 0;
 
     g_has_pending_input = 0;
+    g_mouse_x = 0;
+    g_mouse_y = 0;
+    g_mouse_inside = 0;
+    g_pressed_button = BTN_NONE;
     g_hwnd = CreateWindowExW(0, WINDOW_CLASS_NAME, L"宝石消消乐",
                              style, x, y, window_width, window_height,
                              NULL, NULL, g_instance, NULL);
@@ -447,6 +615,9 @@ void view_close(void)
     }
     g_has_pending_input = 0;
     g_has_board = 0;
+    g_mouse_inside = 0;
+    g_pressed_button = BTN_NONE;
+    g_hand_cursor = NULL;
 }
 
 void view_draw(const Board *b, int score, Pos first, int has_first)
