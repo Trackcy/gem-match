@@ -61,3 +61,25 @@ PH_OVER            退出
 清空格子并累计得分
 按列压缩下落并补充新宝石
 再次扫描，有新匹配则继续一轮；无新匹配或达到上限则结束
+六、接口约定（团队已确认）
+include/ 中头文件规定了函数签名，以下语义约定经团队确认一致：
+
+view_init()：返回 1 表示成功、0 表示失败（main.c 按 !view_init() 判失败）。【王佳欣确认】
+view_poll(Input *in)：返回 1 表示取到事件，in->type 取 IN_SELECT / IN_UNDO / IN_QUIT / IN_NEW，无事件时 in->type 为 IN_NONE；IN_SELECT 时 in->a 为点击的格子 Pos。【王佳欣确认】
+界面用 Win32 GDI 实现（纯 C，src/view.c），链接需 -lgdi32；选中的第一格由 Game 的 first/has_first 保存，view_draw 只负责画，view_poll 只返回 Input，不调 game_handle。【王佳欣确认】
+match_resolve(b, q, &score)：内部完成完整级联，返回本轮消除格子总数，并把分数累加进 *score。【陈盈盈确认】
+us_push / us_pop：保存/恢复“交换前”的棋盘与分数；满时丢最旧、返回 1。【贺童童确认】
+log_append：日志满返回 0，调用方忽略即可。【程可欣】
+七、测试关注点（最低测试集）
+用例	期望
+无效交换	交换后无匹配，棋盘恢复原状
+交叉匹配	同一格属于横向和纵向匹配时，只消除、只计分一次
+连续级联	多轮消除后棋盘无悬空格，分数按规则累计
+边界格	首行、末行、首列、末列交换不会越界
+八、版本与提交规范
+提交前先 git pull 同步队友代码。
+每个人用自己的 GitHub 账号提交，提交信息说明做了什么，例如：
+feat: 游戏控制器状态机、得分日志、主循环与构建脚本
+feat: 棋盘与匹配算法
+fix: 边界格交换越界
+不要提交 .o / .exe 等中间产物（.gitignore 已忽略）。
