@@ -90,14 +90,23 @@ static void run_phases(Game *g)
         switch (g->phase) {
 
         case PH_CHECK:
-            /* 先保存"交换前"的棋盘与分数，再交换 */
+            /* 先保存"交换前"的棋盘与分数 */
             us_push(&g->undo, &g->board, g->score);
+
+            /* 先播交换动画：此时棋盘还是交换前的状态，view 自己画中间帧 */
+            view_animate_swap(&g->board, g->score, g->first, g->has_first,
+                              pending_a, pending_b, 160);
+
+            /* 动画播完再真正交换 */
             board_swap(&g->board, pending_a, pending_b);
 
             if (match_exists(&g->board)) {
                 g->phase = PH_SCAN;            /* 交换有效 */
             } else {
                 us_pop(&g->undo, &g->board, &g->score); /* 无效：恢复原状 */
+                /* 换回去也播一次动画，让玩家看到"换过去又换回来" */
+                view_animate_swap(&g->board, g->score, g->first, g->has_first,
+                                  pending_a, pending_b, 160);
                 g->phase = PH_INPUT;
                 g->has_first = 0;
             }
