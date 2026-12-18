@@ -46,7 +46,6 @@ static ButtonId g_pressed_button = BTN_NONE;
 static HFONT g_font_title = NULL;
 static HFONT g_font_score = NULL;
 static HFONT g_font_button = NULL;
-static HFONT g_font_gem = NULL;
 
 static HDC g_mem_dc = NULL;
 static HBITMAP g_mem_bmp = NULL;
@@ -76,23 +75,44 @@ static const COLORREF COLOR_BUTTON = RGB(43, 51, 79);
 static const COLORREF COLOR_BUTTON_EDGE = RGB(97, 111, 154);
 static const COLORREF COLOR_SELECT = RGB(255, 220, 96);
 
-static const COLORREF GEM_COLOR[GEMS] = {
-    RGB(232, 74, 95),    /* 0：红 */
-    RGB(35, 169, 120),   /* 1：绿 */
-    RGB(245, 197, 66),   /* 2：黄 */
-    RGB(61, 126, 255),   /* 3：蓝 */
-    RGB(148, 87, 214)    /* 4：紫 */
+/*
+ * 每种宝石有自己的暗色底座、主色、亮面、暗面、轮廓色和高光色。
+ * 形状和颜色同时参与区分，不依赖字母或单一颜色。
+ */
+typedef struct {
+    COLORREF tile_bg;
+    COLORREF tile_edge;
+    COLORREF base;
+    COLORREF light;
+    COLORREF dark;
+    COLORREF outline;
+    COLORREF shine;
+} GemStyle;
+
+static const GemStyle GEM_STYLE[GEMS] = {
+    /* 0 红：菱形 */
+    {RGB(54, 29, 43), RGB(104, 53, 73),
+     RGB(232, 74, 95), RGB(255, 137, 153), RGB(151, 34, 58),
+     RGB(95, 20, 42), RGB(255, 224, 229)},
+    /* 1 绿：圆钻 */
+    {RGB(24, 49, 45), RGB(47, 94, 82),
+     RGB(35, 169, 120), RGB(102, 225, 176), RGB(16, 105, 80),
+     RGB(10, 66, 54), RGB(205, 255, 232)},
+    /* 2 黄：六边形 */
+    {RGB(55, 46, 27), RGB(105, 84, 42),
+     RGB(245, 197, 66), RGB(255, 232, 139), RGB(177, 126, 20),
+     RGB(111, 77, 12), RGB(255, 250, 220)},
+    /* 3 蓝：三角切面 */
+    {RGB(27, 43, 76), RGB(48, 77, 132),
+     RGB(61, 126, 255), RGB(133, 183, 255), RGB(30, 79, 184),
+     RGB(20, 48, 118), RGB(220, 235, 255)},
+    /* 4 紫：八边形阶梯切面 */
+    {RGB(43, 31, 68), RGB(82, 62, 120),
+     RGB(148, 87, 214), RGB(207, 159, 251), RGB(91, 45, 145),
+     RGB(53, 25, 96), RGB(239, 217, 255)}
 };
 
-static const COLORREF GEM_EDGE[GEMS] = {
-    RGB(255, 137, 153),
-    RGB(107, 224, 177),
-    RGB(255, 226, 140),
-    RGB(127, 174, 255),
-    RGB(197, 144, 247)
-};
-
-static const wchar_t GEM_LABEL[GEMS] = {L'R', L'G', L'Y', L'B', L'P'};
+static const COLORREF COLOR_GEM_SHADOW = RGB(10, 13, 27);
 
 /* 三个按钮的位置（客户区坐标，单位：像素）。 */
 static const RECT BUTTON_UNDO = {BOARD_X, 584, BOARD_X + 140, 628};
@@ -113,7 +133,6 @@ static void release_fonts(void)
     if (g_font_title)  { DeleteObject(g_font_title);  g_font_title = NULL; }
     if (g_font_score)  { DeleteObject(g_font_score);  g_font_score = NULL; }
     if (g_font_button) { DeleteObject(g_font_button); g_font_button = NULL; }
-    if (g_font_gem)    { DeleteObject(g_font_gem);    g_font_gem = NULL; }
 }
 
 static void release_backbuffer(void)
@@ -195,6 +214,244 @@ static void fill_round_rect(HDC dc, int left, int top, int right, int bottom,
     DeleteObject(brush);
 }
 
+static void polygon_fill(HDC dc, int cx, int cy, const int points[][2],
+                         int count, COLORREF fill, COLORREF border,
+                         int border_width)
+{
+    POINT screen[12];
+    for (int i = 0; i < count; ++i) {
+        screen[i].x = cx + points[i][0];
+        screen[i].y = cy + points[i][1];
+    }
+
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, border_width > 0 ? border_width : 1,
+                         border_width > 0 ? border : fill);
+    HGDIOBJ old_brush = SelectObject(dc, brush);
+    HGDIOBJ old_pen = SelectObject(dc, border_width > 0
+                                      ? (HGDIOBJ)pen
+                                      : GetStockObject(NULL_PEN));
+
+    Polygon(dc, screen, count);
+
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+static void polygon_outline(HDC dc, int cx, int cy, const int points[][2],
+                            int count, COLORREF border, int width)
+{
+    POINT screen[12];
+    for (int i = 0; i < count; ++i) {
+        screen[i].x = cx + points[i][0];
+        screen[i].y = cy + points[i][1];
+    }
+
+    HPEN pen = CreatePen(PS_SOLID, width, border);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Polygon(dc, screen, count);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+}
+
+static void ellipse_fill(HDC dc, int left, int top, int right, int bottom,
+                         COLORREF fill, COLORREF border, int border_width)
+{
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, border_width > 0 ? border_width : 1,
+                         border_width > 0 ? border : fill);
+    HGDIOBJ old_brush = SelectObject(dc, brush);
+    HGDIOBJ old_pen = SelectObject(dc, border_width > 0
+                                      ? (HGDIOBJ)pen
+                                      : GetStockObject(NULL_PEN));
+
+    Ellipse(dc, left, top, right, bottom);
+
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+static void ellipse_outline(HDC dc, int left, int top, int right, int bottom,
+                            COLORREF border, int width)
+{
+    HPEN pen = CreatePen(PS_SOLID, width, border);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, left, top, right, bottom);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+}
+
+/* 0 红宝石：四角尖的菱形，左上亮面、右下暗面。 */
+static void draw_red_gem(HDC dc, int cx, int cy, const GemStyle *s)
+{
+    static const int outer[4][2] = {
+        {0, -20}, {18, 0}, {0, 20}, {-18, 0}
+    };
+    static const int lit[3][2] = {
+        {0, -19}, {-17, 0}, {0, -1}
+    };
+    static const int shaded[3][2] = {
+        {0, -1}, {17, 0}, {0, 19}
+    };
+    static const int glint[4][2] = {
+        {-8, -7}, {-4, -12}, {-2, -8}, {-6, -3}
+    };
+
+    polygon_fill(dc, cx + 2, cy + 3, outer, 4,
+                 COLOR_GEM_SHADOW, COLOR_GEM_SHADOW, 0);
+    polygon_fill(dc, cx, cy, outer, 4, s->base, s->outline, 2);
+    polygon_fill(dc, cx, cy, lit, 3, s->light, s->light, 0);
+    polygon_fill(dc, cx, cy, shaded, 3, s->dark, s->dark, 0);
+    polygon_fill(dc, cx, cy, glint, 4, s->shine, s->shine, 0);
+    polygon_outline(dc, cx, cy, outer, 4, s->outline, 2);
+}
+
+/* 1 绿宝石：圆形切割，用错位的内圆形成右下暗边和左上高光。 */
+static void draw_green_gem(HDC dc, int cx, int cy, const GemStyle *s)
+{
+    const int radius = 19;
+
+    ellipse_fill(dc, cx + 2 - radius, cy + 3 - radius,
+                 cx + 2 + radius, cy + 3 + radius,
+                 COLOR_GEM_SHADOW, COLOR_GEM_SHADOW, 0);
+    ellipse_fill(dc, cx - radius, cy - radius,
+                 cx + radius, cy + radius, s->base, s->base, 0);
+
+    /* 偏右下的暗色弧面。 */
+    ellipse_fill(dc, cx + 2 - 16, cy + 3 - 16,
+                 cx + 2 + 16, cy + 3 + 16, s->dark, s->dark, 0);
+    /* 再盖回一块偏左上的主色圆，只在右下留下月牙形暗部。 */
+    ellipse_fill(dc, cx - 2 - 15, cy - 3 - 15,
+                 cx - 2 + 15, cy - 3 + 15, s->base, s->base, 0);
+    /* 左上亮面和大一点的柔光，最亮处再点一小块高光。 */
+    ellipse_fill(dc, cx - 12, cy - 12, cx + 2, cy - 3,
+                 s->light, s->light, 0);
+    ellipse_fill(dc, cx - 10, cy - 10, cx - 5, cy - 6,
+                 s->shine, s->shine, 0);
+    ellipse_outline(dc, cx - radius, cy - radius,
+                    cx + radius, cy + radius, s->outline, 2);
+}
+
+/* 2 黄宝石：尖顶六边形，从中心向六个顶点做切面明暗。 */
+static void draw_yellow_gem(HDC dc, int cx, int cy, const GemStyle *s)
+{
+    static const int outer[6][2] = {
+        {0, -21}, {18, -11}, {18, 11},
+        {0, 21}, {-18, 11}, {-18, -11}
+    };
+    static const int right_top[3][2] = {
+        {18, -11}, {18, 11}, {0, -1}
+    };
+    static const int right_bottom[3][2] = {
+        {18, 11}, {0, 21}, {0, -1}
+    };
+    static const int left_top[3][2] = {
+        {0, -21}, {-18, -11}, {0, -1}
+    };
+    static const int glint[4][2] = {
+        {-9, -12}, {-4, -16}, {-3, -12}, {-7, -8}
+    };
+
+    polygon_fill(dc, cx + 2, cy + 3, outer, 6,
+                 COLOR_GEM_SHADOW, COLOR_GEM_SHADOW, 0);
+    polygon_fill(dc, cx, cy, outer, 6, s->base, s->base, 0);
+    polygon_fill(dc, cx, cy, right_top, 3, s->dark, s->dark, 0);
+    polygon_fill(dc, cx, cy, right_bottom, 3, s->base, s->base, 0);
+    polygon_fill(dc, cx, cy, left_top, 3, s->light, s->light, 0);
+    polygon_fill(dc, cx, cy, glint, 4, s->shine, s->shine, 0);
+    polygon_outline(dc, cx, cy, outer, 6, s->outline, 2);
+}
+
+/* 3 蓝宝石：三角切割，左亮、右暗、底中等。 */
+static void draw_blue_gem(HDC dc, int cx, int cy, const GemStyle *s)
+{
+    static const int outer[3][2] = {
+        {0, -21}, {20, 14}, {-20, 14}
+    };
+    static const int left[3][2] = {
+        {0, -21}, {-20, 14}, {0, 1}
+    };
+    static const int right[3][2] = {
+        {0, -21}, {20, 14}, {0, 1}
+    };
+    static const int glint[4][2] = {
+        {-8, -4}, {-4, -11}, {-1, -8}, {-5, -1}
+    };
+
+    polygon_fill(dc, cx + 2, cy + 3, outer, 3,
+                 COLOR_GEM_SHADOW, COLOR_GEM_SHADOW, 0);
+    polygon_fill(dc, cx, cy, outer, 3, s->base, s->base, 0);
+    polygon_fill(dc, cx, cy, left, 3, s->light, s->light, 0);
+    polygon_fill(dc, cx, cy, right, 3, s->dark, s->dark, 0);
+    polygon_fill(dc, cx, cy, glint, 4, s->shine, s->shine, 0);
+    polygon_outline(dc, cx, cy, outer, 3, s->outline, 2);
+}
+
+/* 4 紫宝石：八边形阶梯切面，外圈和内台之间分成八块反光面。 */
+static void draw_purple_gem(HDC dc, int cx, int cy, const GemStyle *s)
+{
+    static const int outer[8][2] = {
+        {-7, -19}, {7, -19}, {19, -7}, {19, 7},
+        {7, 19}, {-7, 19}, {-19, 7}, {-19, -7}
+    };
+    static const int inner[8][2] = {
+        {-4, -10}, {4, -10}, {10, -4}, {10, 4},
+        {4, 10}, {-4, 10}, {-10, 4}, {-10, -4}
+    };
+    static const int glint[4][2] = {
+        {-6, -7}, {-2, -9}, {-3, -6}, {-7, -4}
+    };
+
+    polygon_fill(dc, cx + 2, cy + 3, outer, 8,
+                 COLOR_GEM_SHADOW, COLOR_GEM_SHADOW, 0);
+    polygon_fill(dc, cx, cy, outer, 8, s->base, s->base, 0);
+
+    for (int i = 0; i < 8; ++i) {
+        int j = (i + 1) % 8;
+        int quad[4][2] = {
+            {outer[i][0], outer[i][1]},
+            {outer[j][0], outer[j][1]},
+            {inner[j][0], inner[j][1]},
+            {inner[i][0], inner[i][1]}
+        };
+        COLORREF facet;
+        if (i == 0 || i == 7) {
+            facet = s->light;          /* 顶部和左上面受光 */
+        } else if (i >= 2 && i <= 4) {
+            facet = s->dark;           /* 右侧、右下、底部背光 */
+        } else {
+            facet = s->base;
+        }
+        polygon_fill(dc, cx, cy, (const int (*)[2])quad, 4,
+                     facet, facet, 0);
+    }
+
+    polygon_fill(dc, cx, cy, inner, 8, s->base, s->base, 0);
+    polygon_fill(dc, cx, cy, glint, 4, s->shine, s->shine, 0);
+    polygon_outline(dc, cx, cy, inner, 8, s->outline, 1);
+    polygon_outline(dc, cx, cy, outer, 8, s->outline, 2);
+}
+
+static void draw_gem(HDC dc, int value, int cx, int cy, const GemStyle *s)
+{
+    switch (value) {
+    case 0: draw_red_gem(dc, cx, cy, s); break;
+    case 1: draw_green_gem(dc, cx, cy, s); break;
+    case 2: draw_yellow_gem(dc, cx, cy, s); break;
+    case 3: draw_blue_gem(dc, cx, cy, s); break;
+    case 4: draw_purple_gem(dc, cx, cy, s); break;
+    default: break;
+    }
+}
+
 static void draw_button(HDC dc, const RECT *rect, const wchar_t *label,
                         int hovered, int pressed)
 {
@@ -252,31 +509,22 @@ static void draw_tile(HDC dc, int r, int c, int value,
     }
 
     if (value >= 0 && value < GEMS) {
+        const GemStyle *style = &GEM_STYLE[value];
+        int cx = (left + right) / 2;
+        int cy = (top + bottom) / 2;
+
         fill_round_rect(dc, left, top, right, bottom,
-                        TILE_RADIUS, GEM_COLOR[value],
-                        GEM_EDGE[value], 1);
-
-        /* 左上角一小条亮色，让平面色块有一点宝石的高光。 */
-        int shine_left = left + 8;
-        int shine_top = top + 6;
-        fill_round_rect(dc, shine_left, shine_top,
-                        right - 14, shine_top + 5, 4,
-                        GEM_EDGE[value], GEM_EDGE[value], 0);
-
-        HGDIOBJ old_font = SelectObject(dc, g_font_gem);
-        SetTextColor(dc, value == 2 ? RGB(70, 49, 8) : RGB(255, 255, 255));
-        RECT text_rect = {left, top, right, bottom};
-        DrawTextW(dc, &GEM_LABEL[value], 1, &text_rect,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dc, old_font);
+                        TILE_RADIUS, style->tile_bg,
+                        style->tile_edge, 1);
+        draw_gem(dc, value, cx, cy, style);
     } else {
-        /* EMPTY：画一个安静的暗格，不绘制文字。 */
+        /* EMPTY：画一个安静的暗格，不绘制宝石。 */
         fill_round_rect(dc, left, top, right, bottom,
                         TILE_RADIUS, COLOR_CELL, COLOR_CELL_EDGE, 1);
     }
 
     if (selected) {
-        /* 用会呼吸的亮金色边框标出第一格，不遮住宝石文字。 */
+        /* 用会呼吸的亮金色边框标出第一格，不遮住宝石切面。 */
         COLORREF bright = RGB(185 + pulse * 70 / 255,
                               150 + pulse * 70 / 255,
                               45 + pulse * 51 / 255);
@@ -536,10 +784,9 @@ int view_init(void)
     g_font_title = make_font(32, FW_BOLD, L"Microsoft YaHei UI");
     g_font_score = make_font(26, FW_BOLD, L"Microsoft YaHei UI");
     g_font_button = make_font(19, FW_NORMAL, L"Microsoft YaHei UI");
-    g_font_gem = make_font(27, FW_BOLD, L"Segoe UI");
     g_hand_cursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32649)); /* IDC_HAND */
 
-    if (!g_font_title || !g_font_score || !g_font_button || !g_font_gem) {
+    if (!g_font_title || !g_font_score || !g_font_button) {
         release_fonts();
         DeleteObject(g_class_brush);
         g_class_brush = NULL;
