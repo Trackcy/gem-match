@@ -11,6 +11,11 @@ void view_close(void);
 /* 画一帧：棋盘、分数、已选中格（has_first 为 0 时忽略 first） */
 void view_draw(const Board *b, int score, Pos first, int has_first);
 
+/* 在 b 尚未交换时播放 p、q 两格的交换滑行动画，持续 ms 毫秒。
+   动画期间视图自己按约 16ms 一帧刷新；返回后仍由调用者执行真正的交换并 view_draw。 */
+void view_animate_swap(const Board *b, int score, Pos first, int has_first,
+                       Pos p, Pos q, int ms);
+
 /* 取一次输入。返回 1 表示取到事件，0 表示暂时没有 */
 int  view_poll(Input *in);
 

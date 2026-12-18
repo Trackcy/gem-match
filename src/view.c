@@ -19,7 +19,8 @@ enum {
     BOARD_Y = 118,
     CELL_SIZE = 56,
     TILE_INSET = 3,
-    TILE_RADIUS = 16
+    TILE_RADIUS = 16,
+    TILE_SIZE = CELL_SIZE - 2 * TILE_INSET
 };
 
 typedef enum {
@@ -59,6 +60,14 @@ static int g_score = 0;
 static Pos g_first = {-1, -1};
 static int g_has_first = 0;
 static int g_has_board = 0;
+
+/* 只在 view_animate_swap 播放期间为真，用来画交换中的两张宝石牌。 */
+static int g_animating = 0;
+static Pos g_anim_p = {0, 0};
+static Pos g_anim_q = {0, 0};
+static int g_anim_value_p = EMPTY;
+static int g_anim_value_q = EMPTY;
+static int g_anim_progress = 0;  /* 0..255，已含缓动 */
 
 /* 消息处理函数先把事件放在这里，view_poll 再把它交给调用者。 */
 static Input g_pending_input;
@@ -487,6 +496,15 @@ static void draw_button(HDC dc, const RECT *rect, const wchar_t *label,
     SelectObject(dc, old_font);
 }
 
+/* 画一整张宝石牌（彩色底座 + 切面宝石），左上角坐标由调用者给出。 */
+static void draw_gem_card(HDC dc, int left, int top, int value)
+{
+    const GemStyle *style = &GEM_STYLE[value];
+    fill_round_rect(dc, left, top, left + TILE_SIZE, top + TILE_SIZE,
+                    TILE_RADIUS, style->tile_bg, style->tile_edge, 1);
+    draw_gem(dc, value, left + TILE_SIZE / 2, top + TILE_SIZE / 2, style);
+}
+
 static void draw_tile(HDC dc, int r, int c, int value,
                       int selected, int hovered)
 {
@@ -509,14 +527,7 @@ static void draw_tile(HDC dc, int r, int c, int value,
     }
 
     if (value >= 0 && value < GEMS) {
-        const GemStyle *style = &GEM_STYLE[value];
-        int cx = (left + right) / 2;
-        int cy = (top + bottom) / 2;
-
-        fill_round_rect(dc, left, top, right, bottom,
-                        TILE_RADIUS, style->tile_bg,
-                        style->tile_edge, 1);
-        draw_gem(dc, value, cx, cy, style);
+        draw_gem_card(dc, left, top, value);
     } else {
         /* EMPTY：画一个安静的暗格，不绘制宝石。 */
         fill_round_rect(dc, left, top, right, bottom,
@@ -590,10 +601,22 @@ static void draw_scene(HDC dc, int width, int height)
     if (g_has_board) {
         for (int r = 0; r < ROWS; ++r) {
             for (int c = 0; c < COLS; ++c) {
-                int selected = g_has_first
+                int selected = !g_animating && g_has_first
                                && g_first.r == r && g_first.c == c;
-                int hovered = r == hover_r && c == hover_c;
-                draw_tile(dc, r, c, g_board.cell[r][c],
+                int hovered = !g_animating
+                              && r == hover_r && c == hover_c;
+                int value = g_board.cell[r][c];
+
+                /*
+                 * 动画期间把 p、q 原来的原位当作空格，只画暗色底座；
+                 * 两张完整的宝石牌随后按移动后的位置单独画在最上层。
+                 */
+                if (g_animating &&
+                    ((r == g_anim_p.r && c == g_anim_p.c) ||
+                     (r == g_anim_q.r && c == g_anim_q.c))) {
+                    value = EMPTY;
+                }
+                draw_tile(dc, r, c, value,
                           selected, hovered);
             }
         }
@@ -604,6 +627,19 @@ static void draw_scene(HDC dc, int width, int height)
                 draw_tile(dc, r, c, EMPTY, 0, 0);
             }
         }
+    }
+
+    if (g_animating) {
+        int p_left = BOARD_X + g_anim_p.c * CELL_SIZE + TILE_INSET;
+        int p_top = BOARD_Y + g_anim_p.r * CELL_SIZE + TILE_INSET;
+        int q_left = BOARD_X + g_anim_q.c * CELL_SIZE + TILE_INSET;
+        int q_top = BOARD_Y + g_anim_q.r * CELL_SIZE + TILE_INSET;
+        int dx = (q_left - p_left) * g_anim_progress / 255;
+        int dy = (q_top - p_top) * g_anim_progress / 255;
+
+        /* p 处的宝石牌滑向 q；q 处的宝石牌反向滑向 p。 */
+        draw_gem_card(dc, p_left + dx, p_top + dy, g_anim_value_p);
+        draw_gem_card(dc, q_left - dx, q_top - dy, g_anim_value_q);
     }
 
     ButtonId hover_button = g_mouse_inside
@@ -823,6 +859,8 @@ int view_init(void)
     if (y < 0) y = 0;
 
     g_has_pending_input = 0;
+    g_animating = 0;
+    g_anim_progress = 0;
     g_mouse_x = 0;
     g_mouse_y = 0;
     g_mouse_inside = 0;
@@ -862,6 +900,8 @@ void view_close(void)
     }
     g_has_pending_input = 0;
     g_has_board = 0;
+    g_animating = 0;
+    g_anim_progress = 0;
     g_mouse_inside = 0;
     g_pressed_button = BTN_NONE;
     g_hand_cursor = NULL;
@@ -884,6 +924,67 @@ void view_draw(const Board *b, int score, Pos first, int has_first)
         InvalidateRect(g_hwnd, NULL, FALSE);
         UpdateWindow(g_hwnd);
     }
+}
+
+void view_animate_swap(const Board *b, int score, Pos first, int has_first,
+                       Pos p, Pos q, int ms)
+{
+    if (!g_hwnd || !b || ms <= 0) return;
+    if (p.r < 0 || p.r >= ROWS || p.c < 0 || p.c >= COLS ||
+        q.r < 0 || q.r >= ROWS || q.c < 0 || q.c >= COLS) {
+        return;
+    }
+    if (p.r == q.r && p.c == q.c) return;
+
+    int value_p = b->cell[p.r][p.c];
+    int value_q = b->cell[q.r][q.c];
+    if (value_p < 0 || value_p >= GEMS ||
+        value_q < 0 || value_q >= GEMS) {
+        return;
+    }
+
+    /*
+     * 深拷贝当前状态。b 指向的棋盘在整个动画期间都不被修改：
+     * 调用者先看动画，返回后才真正调用 board_swap，再 view_draw 最终画面。
+     */
+    g_board = *b;
+    g_score = score;
+    g_first = first;
+    g_has_first = has_first ? 1 : 0;
+    g_has_board = 1;
+    g_anim_p = p;
+    g_anim_q = q;
+    g_anim_value_p = value_p;
+    g_anim_value_q = value_q;
+    g_anim_progress = 0;
+    g_animating = 1;
+
+    DWORD start = GetTickCount();
+    for (;;) {
+        DWORD elapsed = GetTickCount() - start;
+        int linear;
+        if (elapsed >= (DWORD)ms) {
+            linear = 255;
+        } else {
+            linear = (int)(elapsed * 255u / (DWORD)ms);
+        }
+
+        /* smoothstep 缓动：开始和结束慢，中间快；两端严格为 0 和 255。 */
+        g_anim_progress = linear * linear * (765 - 2 * linear) / 65025;
+
+        InvalidateRect(g_hwnd, NULL, FALSE);
+        UpdateWindow(g_hwnd);
+
+        if (elapsed >= (DWORD)ms) break;
+
+        /* 对齐到开始后的第 16、32、48……毫秒，约 60 帧/秒。 */
+        DWORD next_frame = start + (elapsed / 16u + 1u) * 16u;
+        DWORD now = GetTickCount();
+        if (next_frame > now) Sleep(next_frame - now);
+    }
+
+    g_animating = 0;
+    g_anim_progress = 0;
 }
 
 int view_poll(Input *in)
