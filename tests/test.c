@@ -1137,7 +1137,8 @@ static void run_match_tests(void)
 /* 游戏控制器测试（game.c）                                            */
 /* ------------------------------------------------------------------ */
 
-static void game_load_board(Game *g, const Board *fixture)
+static void game_load_level(Game *g, const Board *fixture,
+                            int level, int target, int moves_left)
 {
     g->board = *fixture;
     q_init(&g->q);
@@ -1149,6 +1150,16 @@ static void game_load_board(Game *g, const Board *fixture)
     g->first.r = 0;
     g->first.c = 0;
     g->has_first = 0;
+    g->level = level;
+    g->target = target;
+    g->moves_left = moves_left;
+    g->moves_max = moves_left;
+    g->state = ST_PLAYING;
+}
+
+static void game_load_board(Game *g, const Board *fixture)
+{
+    game_load_level(g, fixture, 0, LEVEL_TARGET[0], LEVEL_MOVES[0]);
 }
 
 static void game_send(Game *g, InputType type, int r, int c)
@@ -1180,6 +1191,11 @@ static void test_g01_game_init(void)
     CHECK(g.turn == 1);
     CHECK(g.score == 0);
     CHECK(g.has_first == 0);
+    CHECK(g.level == 0);
+    CHECK(g.target == LEVEL_TARGET[0]);
+    CHECK(g.moves_left == LEVEL_MOVES[0]);
+    CHECK(g.moves_max == LEVEL_MOVES[0]);
+    CHECK(g.state == ST_PLAYING);
     CHECK(q_empty(&g.q) == 1);
     CHECK(us_empty(&g.undo) == 1);
     CHECK(log_count(&g.log) == 0);
@@ -1193,10 +1209,12 @@ static void test_g02_invalid_swap_restores_board(void)
     Board blank;
     Board before;
     Game g;
+    int old_moves;
 
     board_make_blank(&blank);
     before = blank;
     game_load_board(&g, &blank);
+    old_moves = g.moves_left;
 
     game_send(&g, IN_SELECT, 0, 0);
     CHECK(g.has_first == 1);
@@ -1213,6 +1231,8 @@ static void test_g02_invalid_swap_restores_board(void)
     CHECK(us_empty(&g.undo) == 1);
     CHECK(q_empty(&g.q) == 1);
     CHECK(g.turn == 1);
+    CHECK(g.moves_left == old_moves);
+    CHECK(g.state == ST_PLAYING);
 }
 
 static void test_g03_valid_swap_advances_turn(void)
@@ -1221,11 +1241,13 @@ static void test_g03_valid_swap_advances_turn(void)
     Game g;
     const LogEntry *entry;
     int old_turn;
+    int old_moves;
 
     board_make_valid_swap_fixture(&fixture);
     CHECK(match_exists(&fixture) == 0);
     game_load_board(&g, &fixture);
     old_turn = g.turn;
+    old_moves = g.moves_left;
 
     game_send(&g, IN_SELECT, 0, 0);
     CHECK(g.has_first == 1);
@@ -1235,6 +1257,8 @@ static void test_g03_valid_swap_advances_turn(void)
     CHECK(g.has_first == 0);
     CHECK(g.turn == old_turn + 1);
     CHECK(g.score > 0);
+    CHECK(g.moves_left == old_moves - 1);
+    CHECK(g.state == ST_PLAYING);
     CHECK(log_count(&g.log) == 1);
     CHECK(g.undo.top == 1);
     CHECK(q_empty(&g.q) == 1);
@@ -1269,10 +1293,12 @@ static void test_g04_boundary_swaps_do_not_overflow(void)
         Board blank;
         Board before;
         Game g;
+        int old_moves;
 
         board_make_blank(&blank);
         before = blank;
         game_load_board(&g, &blank);
+        old_moves = g.moves_left;
         game_send(&g, IN_SELECT, pairs[k][0], pairs[k][1]);
         game_send(&g, IN_SELECT, pairs[k][2], pairs[k][3]);
 
@@ -1283,6 +1309,8 @@ static void test_g04_boundary_swaps_do_not_overflow(void)
         CHECK(log_count(&g.log) == 0);
         CHECK(us_empty(&g.undo) == 1);
         CHECK(g.turn == 1);
+        CHECK(g.moves_left == old_moves);
+        CHECK(g.state == ST_PLAYING);
     }
 }
 
@@ -1325,7 +1353,7 @@ static void test_g06_new_game_and_quit(void)
     Game g;
 
     board_make_valid_swap_fixture(&fixture);
-    game_load_board(&g, &fixture);
+    game_load_level(&g, &fixture, 1, LEVEL_TARGET[1], LEVEL_MOVES[1]);
     game_send(&g, IN_SELECT, 0, 0);
     game_send(&g, IN_SELECT, 0, 1);
     CHECK(g.phase == PH_INPUT);
@@ -1335,6 +1363,11 @@ static void test_g06_new_game_and_quit(void)
     CHECK(g.turn == 1);
     CHECK(g.score == 0);
     CHECK(g.has_first == 0);
+    CHECK(g.level == 0);
+    CHECK(g.target == LEVEL_TARGET[0]);
+    CHECK(g.moves_left == LEVEL_MOVES[0]);
+    CHECK(g.moves_max == LEVEL_MOVES[0]);
+    CHECK(g.state == ST_PLAYING);
     CHECK(log_count(&g.log) == 0);
     CHECK(us_empty(&g.undo) == 1);
     CHECK(q_empty(&g.q) == 1);
@@ -1386,6 +1419,115 @@ static void test_g07_valid_swap_forming_four_run(void)
     CHECK(board_all_valid_gems(&g.board) == 1);
 }
 
+static void test_g08_pass_and_next_level(void)
+{
+    Board fixture;
+    Game g;
+
+    board_make_valid_swap_fixture(&fixture);
+    game_load_level(&g, &fixture, 0, 1, 5);
+
+    game_send(&g, IN_SELECT, 0, 0);
+    game_send(&g, IN_SELECT, 0, 1);
+
+    CHECK(g.phase == PH_INPUT);
+    CHECK(g.score >= 1);
+    CHECK(g.moves_left == 4);
+    CHECK(g.state == ST_PASS);
+    CHECK(game_running(&g) == 1);
+
+    {
+        Board passed_board = g.board;
+        game_send(&g, IN_SELECT, 0, 0);
+        CHECK(boards_equal(&g.board, &passed_board));
+        CHECK(g.has_first == 0);
+        CHECK(g.state == ST_PASS);
+    }
+
+    game_send(&g, IN_NEXT_LEVEL, -1, -1);
+    CHECK(g.level == 1);
+    CHECK(g.target == LEVEL_TARGET[1]);
+    CHECK(g.moves_left == LEVEL_MOVES[1]);
+    CHECK(g.moves_max == LEVEL_MOVES[1]);
+    CHECK(g.state == ST_PLAYING);
+    CHECK(g.phase == PH_INPUT);
+    CHECK(g.score == 0);
+    CHECK(g.turn == 1);
+    CHECK(log_count(&g.log) == 0);
+    CHECK(us_empty(&g.undo) == 1);
+    CHECK(q_empty(&g.q) == 1);
+    CHECK(match_exists(&g.board) == 0);
+    CHECK(board_has_no_empty(&g.board) == 1);
+    CHECK(board_all_valid_gems(&g.board) == 1);
+}
+
+static void test_g09_fail_and_replay_level(void)
+{
+    Board fixture;
+    Board failed_board;
+    Game g;
+
+    board_make_valid_swap_fixture(&fixture);
+    game_load_level(&g, &fixture, 0, 1000000000, 1);
+
+    game_send(&g, IN_SELECT, 0, 0);
+    game_send(&g, IN_SELECT, 0, 1);
+
+    CHECK(g.phase == PH_INPUT);
+    CHECK(g.score < g.target);
+    CHECK(g.moves_left == 0);
+    CHECK(g.state == ST_FAIL);
+    CHECK(game_running(&g) == 1);
+
+    failed_board = g.board;
+    game_send(&g, IN_SELECT, 0, 0);
+    CHECK(boards_equal(&g.board, &failed_board));
+    CHECK(g.has_first == 0);
+    CHECK(g.state == ST_FAIL);
+
+    game_send(&g, IN_REPLAY, -1, -1);
+    CHECK(g.level == 0);
+    CHECK(g.target == LEVEL_TARGET[0]);
+    CHECK(g.moves_left == LEVEL_MOVES[0]);
+    CHECK(g.moves_max == LEVEL_MOVES[0]);
+    CHECK(g.state == ST_PLAYING);
+    CHECK(g.phase == PH_INPUT);
+    CHECK(g.score == 0);
+    CHECK(g.turn == 1);
+    CHECK(log_count(&g.log) == 0);
+    CHECK(us_empty(&g.undo) == 1);
+    CHECK(q_empty(&g.q) == 1);
+    CHECK(match_exists(&g.board) == 0);
+    CHECK(board_has_no_empty(&g.board) == 1);
+    CHECK(board_all_valid_gems(&g.board) == 1);
+}
+
+static void test_g10_final_level_ends_game(void)
+{
+    Board fixture;
+    Game g;
+
+    board_make_valid_swap_fixture(&fixture);
+    game_load_level(&g, &fixture, LEVEL_COUNT - 1, 1, 5);
+
+    /* 仍在进行时，跳过/重玩类输入不能改变进度。 */
+    game_send(&g, IN_NEXT_LEVEL, -1, -1);
+    game_send(&g, IN_REPLAY, -1, -1);
+    CHECK(g.level == LEVEL_COUNT - 1);
+    CHECK(g.score == 0);
+    CHECK(g.state == ST_PLAYING);
+    CHECK(g.phase == PH_INPUT);
+
+    game_send(&g, IN_SELECT, 0, 0);
+    game_send(&g, IN_SELECT, 0, 1);
+    CHECK(g.state == ST_PASS);
+    CHECK(game_running(&g) == 1);
+
+    game_send(&g, IN_NEXT_LEVEL, -1, -1);
+    CHECK(g.phase == PH_OVER);
+    CHECK(game_running(&g) == 0);
+}
+
 static void run_game_tests(void)
 {
     run_case("G01", "game_init builds an idle board with no initial match",
@@ -1402,6 +1544,12 @@ static void run_game_tests(void)
              test_g06_new_game_and_quit);
     run_case("G07", "a valid swap that forms four in a row clears at least four",
              test_g07_valid_swap_forming_four_run);
+    run_case("G08", "reaching the target enters PASS and loads the next level",
+             test_g08_pass_and_next_level);
+    run_case("G09", "using all moves enters FAIL and replay restarts the level",
+             test_g09_fail_and_replay_level);
+    run_case("G10", "the final level ends the game after next-level input",
+             test_g10_final_level_ends_game);
 }
 
 int main(void)
