@@ -53,3 +53,9 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Visual Studio / tests
+.vs/
+build/
+TestResults/
+*.vcxproj.user
