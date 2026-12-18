@@ -31,6 +31,13 @@ typedef enum {
     BTN_COUNT
 } ButtonId;
 
+/* 与 game.h 的 LevelState 数值一致；view.c 不直接依赖控制器头文件。 */
+typedef enum {
+    VIEW_LEVEL_PLAYING = 0,
+    VIEW_LEVEL_PASS = 1,
+    VIEW_LEVEL_FAIL = 2
+} ViewLevelState;
+
 static const wchar_t WINDOW_CLASS_NAME[] = L"GemMatchViewWindow";
 
 static HINSTANCE g_instance = NULL;
@@ -43,6 +50,7 @@ static int g_mouse_x = 0;
 static int g_mouse_y = 0;
 static int g_mouse_inside = 0;
 static ButtonId g_pressed_button = BTN_NONE;
+static int g_pressed_result = -1;
 
 static HFONT g_font_title = NULL;
 static HFONT g_font_score = NULL;
@@ -68,6 +76,14 @@ static Pos g_anim_q = {0, 0};
 static int g_anim_value_p = EMPTY;
 static int g_anim_value_q = EMPTY;
 static int g_anim_progress = 0;  /* 0..255，已含缓动 */
+
+/* view_draw_level 传来的关卡信息；旧的 view_draw 不显示这些内容。 */
+static int g_show_level_info = 0;
+static int g_level = 0;
+static int g_level_count = 1;
+static int g_target = 0;
+static int g_moves_left = 0;
+static ViewLevelState g_level_state = VIEW_LEVEL_PLAYING;
 
 /* 消息处理函数先把事件放在这里，view_poll 再把它交给调用者。 */
 static Input g_pending_input;
@@ -127,6 +143,19 @@ static const COLORREF COLOR_GEM_SHADOW = RGB(10, 13, 27);
 static const RECT BUTTON_UNDO = {BOARD_X, 584, BOARD_X + 140, 628};
 static const RECT BUTTON_NEW = {BOARD_X + 154, 584, BOARD_X + 294, 628};
 static const RECT BUTTON_QUIT = {BOARD_X + 308, 584, BOARD_X + 448, 628};
+
+/* 顶部三块关卡信息牌：第 N 关、目标分、剩余步数。 */
+static const RECT LEVEL_CHIP = {BOARD_X, 66, BOARD_X + 138, 100};
+static const RECT TARGET_CHIP = {BOARD_X + 155, 66, BOARD_X + 293, 100};
+static const RECT MOVES_CHIP = {BOARD_X + 310, 66, BOARD_X + 448, 100};
+
+/* 过关/失败时盖住棋盘和普通按钮的结算面板及三个选项。 */
+static const RECT RESULT_PANEL = {84, 112, 556, 636};
+static const RECT RESULT_BUTTONS[3] = {
+    {154, 360, 486, 412},
+    {154, 424, 486, 474},
+    {154, 486, 486, 536}
+};
 
 static HFONT make_font(int pixel_height, int weight, const wchar_t *face)
 {
@@ -188,6 +217,45 @@ static ButtonId hit_button_at(int x, int y)
     if (PtInRect(&BUTTON_NEW, p)) return BTN_NEW;
     if (PtInRect(&BUTTON_QUIT, p)) return BTN_QUIT;
     return BTN_NONE;
+}
+
+/* 只有通过 view_draw_level 进入过关/失败状态时，结算面板才生效。 */
+static int result_buttons_active(void)
+{
+    return g_show_level_info &&
+           (g_level_state == VIEW_LEVEL_PASS ||
+            g_level_state == VIEW_LEVEL_FAIL);
+}
+
+/* 返回鼠标所在的结算选项下标 0/1/2；不在任何选项上返回 -1。 */
+static int hit_result_button_at(int x, int y)
+{
+    POINT p = {x, y};
+    if (!result_buttons_active()) return -1;
+    for (int i = 0; i < 3; ++i) {
+        if (PtInRect(&RESULT_BUTTONS[i], p)) return i;
+    }
+    return -1;
+}
+
+/*
+ * 把结算面板的按钮翻译成 InputType：
+ *   过关：下一关(或完成游戏) / 重玩本关 / 退出
+ *   失败：重试本关 / 从第 1 关重新开始 / 退出
+ * 失败时绝不返回 IN_NEXT_LEVEL，避免跳过未通过的关卡。
+ */
+static InputType result_choice_type(int index)
+{
+    if (g_level_state == VIEW_LEVEL_FAIL) {
+        if (index == 0) return IN_REPLAY;
+        if (index == 1) return IN_NEW;
+        if (index == 2) return IN_QUIT;
+    } else if (g_level_state == VIEW_LEVEL_PASS) {
+        if (index == 0) return IN_NEXT_LEVEL;
+        if (index == 1) return IN_REPLAY;
+        if (index == 2) return IN_QUIT;
+    }
+    return IN_NONE;
 }
 
 /* 0..255 的三角波，纯整数计算，用来做选中框的呼吸亮度。 */
@@ -496,6 +564,203 @@ static void draw_button(HDC dc, const RECT *rect, const wchar_t *label,
     SelectObject(dc, old_font);
 }
 
+/* 顶部的三块状态牌：第 N/总关数关、目标分、剩余步数。 */
+static void draw_level_bar(HDC dc)
+{
+    static const COLORREF chip_fill = RGB(29, 36, 61);
+    static const COLORREF chip_edge = RGB(67, 84, 128);
+    const RECT *chips[3] = {&LEVEL_CHIP, &TARGET_CHIP, &MOVES_CHIP};
+    wchar_t text[3][64];
+    COLORREF text_color[3];
+    int count = g_level_count > 0 ? g_level_count : 1;
+
+    swprintf(text[0], 64, L"第 %d / %d 关", g_level + 1, count);
+    swprintf(text[1], 64, L"目标分  %d", g_target);
+    swprintf(text[2], 64, L"剩余步数  %d", g_moves_left);
+
+    text_color[0] = RGB(190, 214, 255);
+    text_color[1] = COLOR_MUTED;
+    text_color[2] = COLOR_TEXT;
+    if (g_level_state == VIEW_LEVEL_FAIL ||
+        (g_level_state == VIEW_LEVEL_PLAYING && g_moves_left <= 3)) {
+        text_color[2] = RGB(255, 141, 149);
+    }
+
+    HGDIOBJ old_font = SelectObject(dc, g_font_button);
+    for (int i = 0; i < 3; ++i) {
+        fill_round_rect(dc, chips[i]->left, chips[i]->top,
+                        chips[i]->right, chips[i]->bottom,
+                        10, chip_fill, chip_edge, 1);
+        RECT tr = *chips[i];
+        SetTextColor(dc, text_color[i]);
+        DrawTextW(dc, text[i], -1, &tr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, old_font);
+}
+
+typedef struct {
+    COLORREF accent;
+    COLORREF primary;
+    COLORREF primary_hover;
+    COLORREF primary_pressed;
+} ResultColors;
+
+static void draw_result_button(HDC dc, const RECT *rect,
+                               const wchar_t *label, int hovered, int pressed,
+                               int primary, const ResultColors *colors)
+{
+    COLORREF fill = COLOR_BUTTON;
+    COLORREF edge = COLOR_BUTTON_EDGE;
+    COLORREF text = COLOR_TEXT;
+    int border_width = 1;
+
+    if (primary) {
+        fill = colors->primary;
+        edge = colors->accent;
+        text = RGB(255, 255, 255);
+        border_width = 2;
+        if (pressed) {
+            fill = colors->primary_pressed;
+            border_width = 2;
+        } else if (hovered) {
+            fill = colors->primary_hover;
+            text = RGB(255, 255, 255);
+        }
+    } else if (pressed) {
+        fill = RGB(31, 40, 67);
+        edge = colors->accent;
+        text = RGB(255, 238, 204);
+        border_width = 2;
+    } else if (hovered) {
+        fill = RGB(58, 73, 114);
+        edge = colors->accent;
+        border_width = 2;
+    }
+
+    fill_round_rect(dc, rect->left, rect->top, rect->right, rect->bottom,
+                    12, fill, edge, border_width);
+
+    HGDIOBJ old_font = SelectObject(dc, g_font_button);
+    SetTextColor(dc, text);
+    RECT tr = *rect;
+    if (pressed) {
+        tr.top += 1;
+        tr.bottom += 1;
+    }
+    DrawTextW(dc, label, -1, &tr,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old_font);
+}
+
+static void draw_result_overlay(HDC dc)
+{
+    int failed = g_level_state == VIEW_LEVEL_FAIL;
+    int last_level = g_level_count > 0 && g_level + 1 >= g_level_count;
+    const wchar_t *title;
+    const wchar_t *labels[3];
+    wchar_t subtitle[128];
+    wchar_t summary[128];
+
+    ResultColors colors;
+    if (failed) {
+        colors.accent = RGB(255, 132, 145);
+        colors.primary = RGB(166, 61, 82);
+        colors.primary_hover = RGB(198, 78, 96);
+        colors.primary_pressed = RGB(130, 44, 62);
+        title = L"本关失败";
+        labels[0] = L"重试本关  Enter / R";
+        labels[1] = L"重新开始  N";
+        labels[2] = L"退出游戏  Esc";
+    } else {
+        colors.accent = RGB(110, 231, 181);
+        colors.primary = RGB(31, 133, 107);
+        colors.primary_hover = RGB(44, 165, 133);
+        colors.primary_pressed = RGB(23, 103, 82);
+        title = last_level ? L"全部通关！" : L"恭喜过关！";
+        labels[0] = last_level ? L"完成游戏  Enter" : L"进入下一关  Enter";
+        labels[1] = L"重玩本关  R";
+        labels[2] = L"退出游戏  Esc";
+    }
+
+    if (failed) {
+        int gap = g_target - g_score;
+        if (gap < 0) gap = 0;
+        swprintf(subtitle, 128, L"步数已用完，还差 %d 分达标。", gap);
+    } else if (last_level) {
+        swprintf(subtitle, 128, L"所有关卡目标已达成，太厉害了！");
+    } else {
+        swprintf(subtitle, 128, L"本关目标已达成，继续挑战下一关吧！");
+    }
+    swprintf(summary, 128, L"本关得分  %d  /  目标分  %d", g_score, g_target);
+
+    /* 不透明面板同时挡住后面的棋盘和普通按钮，避免误点。 */
+    fill_round_rect(dc, RESULT_PANEL.left + 4, RESULT_PANEL.top + 4,
+                    RESULT_PANEL.right + 4, RESULT_PANEL.bottom + 4,
+                    24, COLOR_GEM_SHADOW, COLOR_GEM_SHADOW, 0);
+    COLORREF panel_edge = failed ? RGB(150, 69, 84) : RGB(55, 137, 115);
+    fill_round_rect(dc, RESULT_PANEL.left, RESULT_PANEL.top,
+                    RESULT_PANEL.right, RESULT_PANEL.bottom,
+                    24, RGB(22, 28, 48), panel_edge, 2);
+
+    /* 顶部状态图标：绿色对勾表示过关，红色叉号表示失败。 */
+    int cx = 320;
+    int cy = 164;
+    int r = 24;
+    COLORREF icon_fill = failed ? RGB(76, 31, 43) : RGB(24, 76, 63);
+    ellipse_fill(dc, cx - r, cy - r, cx + r, cy + r,
+                 icon_fill, colors.accent, 2);
+    HPEN pen = CreatePen(PS_SOLID, 5, colors.accent);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    if (failed) {
+        MoveToEx(dc, cx - 10, cy - 10, NULL);
+        LineTo(dc, cx + 10, cy + 10);
+        MoveToEx(dc, cx + 10, cy - 10, NULL);
+        LineTo(dc, cx - 10, cy + 10);
+    } else {
+        MoveToEx(dc, cx - 11, cy, NULL);
+        LineTo(dc, cx - 3, cy + 9);
+        LineTo(dc, cx + 13, cy - 10);
+    }
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ old_font = SelectObject(dc, g_font_title);
+    SetTextColor(dc, colors.accent);
+    RECT title_rect = {110, 194, 530, 248};
+    DrawTextW(dc, title, -1, &title_rect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, g_font_button);
+    SetTextColor(dc, RGB(203, 212, 235));
+    RECT subtitle_rect = {110, 248, 530, 282};
+    DrawTextW(dc, subtitle, -1, &subtitle_rect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, g_font_score);
+    SetTextColor(dc, COLOR_TEXT);
+    RECT summary_rect = {110, 286, 530, 330};
+    DrawTextW(dc, summary, -1, &summary_rect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    int hover = g_mouse_inside
+                ? hit_result_button_at(g_mouse_x, g_mouse_y)
+                : -1;
+    for (int i = 0; i < 3; ++i) {
+        draw_result_button(dc, &RESULT_BUTTONS[i], labels[i],
+                           hover == i, g_pressed_result == i,
+                           i == 0, &colors);
+    }
+
+    SelectObject(dc, g_font_button);
+    SetTextColor(dc, RGB(145, 157, 191));
+    RECT hint_rect = {110, 550, 530, 580};
+    DrawTextW(dc, L"选择一个选项继续游戏", -1, &hint_rect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old_font);
+}
+
 /* 画一整张宝石牌（彩色底座 + 切面宝石），左上角坐标由调用者给出。 */
 static void draw_gem_card(HDC dc, int left, int top, int value)
 {
@@ -563,13 +828,14 @@ static void draw_tile(HDC dc, int r, int c, int value,
 static void draw_scene(HDC dc, int width, int height)
 {
     RECT full = {0, 0, width, height};
+    int modal = result_buttons_active();
     FillRect(dc, &full, g_class_brush);
     SetBkMode(dc, TRANSPARENT);
 
     /* 标题 */
     HGDIOBJ old_font = SelectObject(dc, g_font_title);
     SetTextColor(dc, COLOR_TEXT);
-    RECT title_rect = {BOARD_X, 24, 365, 72};
+    RECT title_rect = {BOARD_X, 16, 365, 60};
     DrawTextW(dc, L"宝石消消乐", -1, &title_rect,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -579,10 +845,14 @@ static void draw_scene(HDC dc, int width, int height)
     wchar_t score_text[48];
     swprintf(score_text, sizeof(score_text) / sizeof(score_text[0]),
              L"得分  %d", g_score);
-    RECT score_rect = {365, 30, BOARD_X + 448, 70};
+    RECT score_rect = {365, 20, BOARD_X + 448, 58};
     DrawTextW(dc, score_text, -1, &score_rect,
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, old_font);
+
+    if (g_show_level_info) {
+        draw_level_bar(dc);
+    }
 
     /* 棋盘外框和底板 */
     fill_round_rect(dc, BOARD_X - 10, BOARD_Y - 10,
@@ -592,7 +862,7 @@ static void draw_scene(HDC dc, int width, int height)
 
     int hover_r = -1;
     int hover_c = -1;
-    if (g_mouse_inside &&
+    if (g_mouse_inside && !modal &&
         !board_cell_at(g_mouse_x, g_mouse_y, &hover_r, &hover_c)) {
         hover_r = -1;
         hover_c = -1;
@@ -601,9 +871,9 @@ static void draw_scene(HDC dc, int width, int height)
     if (g_has_board) {
         for (int r = 0; r < ROWS; ++r) {
             for (int c = 0; c < COLS; ++c) {
-                int selected = !g_animating && g_has_first
+                int selected = !modal && !g_animating && g_has_first
                                && g_first.r == r && g_first.c == c;
-                int hovered = !g_animating
+                int hovered = !modal && !g_animating
                               && r == hover_r && c == hover_c;
                 int value = g_board.cell[r][c];
 
@@ -640,6 +910,11 @@ static void draw_scene(HDC dc, int width, int height)
         /* p 处的宝石牌滑向 q；q 处的宝石牌反向滑向 p。 */
         draw_gem_card(dc, p_left + dx, p_top + dy, g_anim_value_p);
         draw_gem_card(dc, q_left - dx, q_top - dy, g_anim_value_q);
+    }
+
+    if (modal) {
+        draw_result_overlay(dc);
+        return;
     }
 
     ButtonId hover_button = g_mouse_inside
@@ -737,13 +1012,18 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message,
         if (LOWORD(lparam) == HTCLIENT) {
             POINT p;
             int r, c;
-            if (GetCursorPos(&p) && ScreenToClient(hwnd, &p) &&
-                (hit_button_at(p.x, p.y) != BTN_NONE ||
-                 board_cell_at(p.x, p.y, &r, &c))) {
-                if (g_hand_cursor) {
-                    SetCursor(g_hand_cursor);
-                    return TRUE;
+            int interactive = 0;
+            if (GetCursorPos(&p) && ScreenToClient(hwnd, &p)) {
+                if (result_buttons_active()) {
+                    interactive = hit_result_button_at(p.x, p.y) >= 0;
+                } else {
+                    interactive = hit_button_at(p.x, p.y) != BTN_NONE ||
+                                  board_cell_at(p.x, p.y, &r, &c);
                 }
+            }
+            if (interactive && g_hand_cursor) {
+                SetCursor(g_hand_cursor);
+                return TRUE;
             }
         }
         return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -756,6 +1036,23 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message,
         g_mouse_x = p.x;
         g_mouse_y = p.y;
         g_mouse_inside = 1;
+
+        /*
+         * 结算面板是模态的：只接受面板上的三个选项，
+         * 面板后面的棋盘、撤销、新游戏、退出按钮通通不响应。
+         */
+        if (result_buttons_active()) {
+            int choice = hit_result_button_at(p.x, p.y);
+            g_pressed_button = BTN_NONE;
+            g_pressed_result = choice;
+            if (choice >= 0) {
+                queue_input(result_choice_type(choice), -1, -1);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+
+        g_pressed_result = -1;
         g_pressed_button = hit_button_at(p.x, p.y);
 
         if (g_pressed_button == BTN_UNDO) {
@@ -773,6 +1070,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message,
 
     case WM_LBUTTONUP:
         g_pressed_button = BTN_NONE;
+        g_pressed_result = -1;
         g_mouse_x = GET_X_LPARAM(lparam);
         g_mouse_y = GET_Y_LPARAM(lparam);
         g_mouse_inside = 1;
@@ -782,6 +1080,20 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message,
     case WM_KEYDOWN:
         /* 按住按键时的自动重复不再当作新事件。 */
         if (lparam & 0x40000000) return 0;
+
+        if (result_buttons_active()) {
+            if (wparam == VK_RETURN) {
+                queue_input(result_choice_type(0), -1, -1);
+            } else if (wparam == 'R') {
+                queue_input(IN_REPLAY, -1, -1);
+            } else if (wparam == 'N' &&
+                       g_level_state == VIEW_LEVEL_FAIL) {
+                queue_input(IN_NEW, -1, -1);
+            } else if (wparam == VK_ESCAPE || wparam == 'Q') {
+                queue_input(IN_QUIT, -1, -1);
+            }
+            return 0;
+        }
 
         if (wparam == VK_ESCAPE || wparam == 'Q') {
             queue_input(IN_QUIT, -1, -1);
@@ -865,6 +1177,13 @@ int view_init(void)
     g_mouse_y = 0;
     g_mouse_inside = 0;
     g_pressed_button = BTN_NONE;
+    g_pressed_result = -1;
+    g_show_level_info = 0;
+    g_level = 0;
+    g_level_count = 1;
+    g_target = 0;
+    g_moves_left = 0;
+    g_level_state = VIEW_LEVEL_PLAYING;
     g_hwnd = CreateWindowExW(0, WINDOW_CLASS_NAME, L"宝石消消乐",
                              style, x, y, window_width, window_height,
                              NULL, NULL, g_instance, NULL);
@@ -904,6 +1223,9 @@ void view_close(void)
     g_anim_progress = 0;
     g_mouse_inside = 0;
     g_pressed_button = BTN_NONE;
+    g_pressed_result = -1;
+    g_show_level_info = 0;
+    g_level_state = VIEW_LEVEL_PLAYING;
     g_hand_cursor = NULL;
 }
 
@@ -919,6 +1241,44 @@ void view_draw(const Board *b, int score, Pos first, int has_first)
     g_score = score;
     g_first = first;
     g_has_first = has_first ? 1 : 0;
+    /* 兼容旧的调用者/旧演示：不显示关卡信息，也不启用结算面板。 */
+    g_show_level_info = 0;
+    g_level_state = VIEW_LEVEL_PLAYING;
+    g_pressed_result = -1;
+
+    if (g_hwnd) {
+        InvalidateRect(g_hwnd, NULL, FALSE);
+        UpdateWindow(g_hwnd);
+    }
+}
+
+void view_draw_level(const Board *b, int score, Pos first, int has_first,
+                     int level, int level_count, int target,
+                     int moves_left, int state)
+{
+    if (b) {
+        g_board = *b;
+        g_has_board = 1;
+    } else {
+        g_has_board = 0;
+    }
+
+    g_score = score;
+    g_first = first;
+    g_has_first = has_first ? 1 : 0;
+    g_level = level;
+    g_level_count = level_count;
+    g_target = target;
+    g_moves_left = moves_left;
+
+    if (state == VIEW_LEVEL_PASS) {
+        g_level_state = VIEW_LEVEL_PASS;
+    } else if (state == VIEW_LEVEL_FAIL) {
+        g_level_state = VIEW_LEVEL_FAIL;
+    } else {
+        g_level_state = VIEW_LEVEL_PLAYING;
+    }
+    g_show_level_info = 1;
 
     if (g_hwnd) {
         InvalidateRect(g_hwnd, NULL, FALSE);
