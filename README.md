@@ -58,7 +58,7 @@ mingw32-make clean    # 清理 .o 与 exe
 
 ### 方式 B：Visual Studio 2026
 
-- 完整游戏：`gem-match-game.sln`（含 `view.c`、`main.c`），运行即打开游戏窗口；
+- 完整游戏：`gem-match.sln` 只用于测试；完整游戏请用 MinGW + `Makefile`（`mingw32-make` 后运行 `gem-match.exe`），或把 `src/*.c`（不含 `main.c`）与 `view.c`、`main.c` 建一个 VS 工程。
 - 自动化测试：`gem-match.sln` → `tests/GemMatchTests.vcxproj`，控制台运行测试（不打开窗口）。
 
 测试的运行方法与证据见 `tests/TESTING.md`。
@@ -112,7 +112,7 @@ PH_OVER            退出
 - 无效交换：交换后 `match_exists` 为假 → `us_pop` 恢复交换前棋盘与分数 → 回 `PH_INPUT`（不扣步数）。
 - 有效交换：`match_resolve` 一次做完“扫描→入队→消除→下落→再扫描”的级联循环。
 - 撤销：`IN_UNDO` 时 `us_pop` 恢复上一回合前的棋盘和分数（步数不退回）。
-- 过关/失败：`LevelState` 为 `ST_PASS` / `ST_FAIL`，玩家按 `N` 进入下一关、按 `R` 重玩本关；第 3 关通关后按 `N` 退出。
+- 过关/失败：`LevelState` 为 `ST_PASS` / `ST_FAIL`，过关面板：`Enter` 进入下一关、`R` 重玩本关、`Esc` 退出；第 3 关通关后按 `Enter` 完成游戏。失败面板：`Enter`/`R` 重试本关、`N` 重新开始、`Esc` 退出。
 
 ### 关卡与步数规则（`game.c`）
 
@@ -161,7 +161,7 @@ PH_OVER            退出
 
 ## 七、测试
 
-自动化测试覆盖撤销栈、分数日志、棋盘、循环队列、匹配与级联、控制器，共 **38 个用例、911 项检查**，在 VS 2026 x64 的 Debug / Release 下全部通过（证据见 `tests/evidence/`）。
+自动化测试覆盖撤销栈、分数日志、棋盘、循环队列、匹配与级联、控制器，共 **41 个用例、985 项检查**，在 VS 2026 x64 的 Debug / Release 下全部通过（证据见 `tests/evidence/`）。
 
 | 最低测试集 | 用例 | 结果 |
 |---|---|---|
@@ -175,7 +175,8 @@ PH_OVER            退出
 
 - D-001：撤销栈满时，一次无效交换会先丢掉最旧快照（满栈无效交换问题）；
 - D-002：撤销只恢复棋盘与分数，不回退 `turn` 与 `ScoreLog`（撤销是否撤销整个回合待确认）；
-- D-005：`game.c` 的 `round_score` 可能未初始化（MSVC 警告 C4701）。
+- D-005：`game.c` 的 `round_score` 可能未初始化（MSVC 警告 C4701）；
+- D-006：失败面板之外，控制器仍接受 `IN_NEXT_LEVEL`（界面已限制，控制器层待补状态守卫）。
 
 ---
 
