@@ -31,7 +31,7 @@ gem-match/
 │  └─ view.c          王佳欣：图形界面、鼠标输入与交换动画（Win32 GDI）
 ├─ tests/
 │  ├─ test.c          贺童童：自动化测试用例
-│  ├─ TESTING.md      贺童童：测试文档（用例、缺陷跟踪、运行方法）
+│  ├─ TESTING.md      贺童童：测试文档（用例、运行方法、结论）
 │  ├─ GemMatchTests.vcxproj  测试工程
 │  └─ evidence/       测试与构建证据（可复现输出）
 ├─ Makefile           程可欣：构建脚本
